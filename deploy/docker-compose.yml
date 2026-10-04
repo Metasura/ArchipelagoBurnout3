@@ -4,7 +4,7 @@ services:
     build:
       context: ..
     # Name image for use in web service
-    image: archipelago-base
+    image: archipelago:latest
     # Use locally-built image
     pull_policy: never
     # Launch main process without website hosting (config override)
@@ -25,7 +25,7 @@ services:
       test: ["NONE"]
   web:
     # Use image build by multiworld service
-    image: archipelago-base
+    image: archipelago:latest
     # Use locally-built image
     pull_policy: never
     # Launch gunicorn targeting WebHost application
@@ -51,7 +51,7 @@ services:
       - ./example_nginx.conf:/etc/nginx/nginx.conf
     ports:
       # Nginx listening internally on port 80 -- mapped to 8080 on host
-      - 8080:80
+      - 12345:80
     depends_on:
       - web
 
