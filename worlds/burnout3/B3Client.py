@@ -34,6 +34,10 @@ VALID_MEDAL_VALUES = {0x00, 0x01, 0x02, 0x03, 0xFF}
 VAL_UNLOCKED = 0x01
 VAL_LOCKED = 0x00
 VAL_BRONZE, VAL_SILVER, VAL_GOLD = 0x01, 0x02, 0x03
+CHECKS_START = min(e.addr_check for e in ALL_MEDALS_LIST + ALL_OTHERS_LIST)
+CHECKS_END = max(e.addr_check for e in ALL_MEDALS_LIST + ALL_OTHERS_LIST)
+UNLOCKS_START = min(i.addr_unlock for i in ALL_ITEMS_BY_ID.values() if i.addr_unlock is not None)
+UNLOCKS_END = max(i.addr_unlock for i in ALL_ITEMS_BY_ID.values() if i.addr_unlock is not None)
 CURRENT_EVENT_ADDRESS = 0x01E901C8
 CRASH_STATE_ADDRESS = 0x0064EC9A
 
@@ -141,13 +145,13 @@ class PS2Context(CommonContext):
                         self.send_msgs([{"cmd": "ConnectUpdate", "tags": list(self.tags)}]),
                         self.loop
                     )
-                
-        elif cmd == "Bounced":
-            tags = args.get("tags", [])
-            if "DeathLink" in tags:
-                self.on_deathlink(args.get("data", {}))
-    
+        # "Bounced" DeathLink packets are already dispatched to on_deathlink by CommonClient
+        # (with de-duplication on last_death_link), so they must not be handled again here.
+
     def on_deathlink(self, data: dict):
+        # Remember this death so CommonClient ignores duplicates of the same packet.
+        self.last_death_link = data.get("time", self.last_death_link)
+
         if not getattr(self, "death_link_enabled", False):
             return
 
@@ -155,7 +159,10 @@ class PS2Context(CommonContext):
 
         if source == self.username:
             return
-    
+
+        # The crash we are about to trigger must not be sent back as a new DeathLink.
+        self.last_deathlink_time = time.time()
+
         try:
             self.pine.write_int8(0x00197000, 1)
         except Exception as e:
@@ -225,9 +232,7 @@ def update_dynamic_values(ctx: PS2Context):
         deathlink_status = "ON" if 'DeathLink' in ctx.tags else "OFF"
 
         def write_utf16(address, text):
-            bytes_to_write = (text + '\0').encode('utf-16le')
-            for i, b in enumerate(bytes_to_write):
-                ctx.pine.write_int8(address + i, b)
+            ctx.pine.write_bytes(address, (text + '\0').encode('utf-16le'))
 
         write_utf16(0x01E94F4C, etat_serveur)    
         write_utf16(0x01E94F6C, val_obtained)    
@@ -273,13 +278,33 @@ def try_connect_pine(ctx: PS2Context):
             ctx.connected_to_pcsx2 = False
         return False
 
+def read_snapshot(ctx, start, end):
+    """Reads [start, end] in one pass (8 bytes per PINE request instead of 1)."""
+    data = ctx.pine.read_bytes(start, end - start + 1)
+    return lambda address: data[address - start]
+
+
 def check_locations(ctx, loop_count):
     if loop_count % 3 != 0: return
+    try:
+        read = read_snapshot(ctx, CHECKS_START, CHECKS_END)
+    except Exception as e:
+        logger.debug(f"[PINE] check_locations read failed: {e}")
+        return
+
+    # If any medal byte holds a value the game never writes, this memory is not Burnout 3
+    # save data (demo ELF, another game, loading screen...). Ignore the whole scan.
+    invalid = [event.name for event in ALL_MEDALS_LIST if read(event.addr_check) not in VALID_MEDAL_VALUES]
+    if invalid:
+        if not getattr(ctx, "invalid_scan_logged", False):
+            logger.warning(f"[PINE] Unexpected medal memory ({len(invalid)} invalid values), checks paused.")
+            ctx.invalid_scan_logged = True
+        return
+    ctx.invalid_scan_logged = False
+
     new_checks = []
     for event in ALL_MEDALS_LIST:
-        try:
-            medal_val = ctx.pine.read_int8(event.addr_check)
-        except: continue
+        medal_val = read(event.addr_check)
         if medal_val == 0xFF: continue
         loc_bronze = event.ap_id * 10 + 1
         loc_silver = event.ap_id * 10 + 2
@@ -294,9 +319,7 @@ def check_locations(ctx, loop_count):
             new_checks.append(loc_gold); 
     
     for other in ALL_OTHERS_LIST:
-        try:
-            other_val = ctx.pine.read_int8(other.addr_check)
-        except: continue
+        other_val = read(other.addr_check)
 
         if other_val == 0x00: continue
 
@@ -311,8 +334,13 @@ def check_locations(ctx, loop_count):
 def enforce_state(ctx, loop_count):
     if loop_count % 2 != 0: return
     received_ids = set()
-    for item in ctx.items_received:
+    for item in list(ctx.items_received):
         received_ids.add(item.item)
+    try:
+        read = read_snapshot(ctx, UNLOCKS_START, UNLOCKS_END)
+    except Exception as e:
+        logger.debug(f"[PINE] enforce_state read failed: {e}")
+        return
     for ap_id, game_item in ALL_ITEMS_BY_ID.items():
         if game_item.addr_unlock is None:
             continue
@@ -320,7 +348,7 @@ def enforce_state(ctx, loop_count):
         target_value = VAL_UNLOCKED if ap_id in received_ids else VAL_LOCKED
 
         try:
-            current_val = ctx.pine.read_int8(game_item.addr_unlock)            
+            current_val = read(game_item.addr_unlock)
             if target_value == VAL_LOCKED:
                 if current_val != VAL_LOCKED:
                     ctx.pine.write_int8(game_item.addr_unlock, VAL_LOCKED)          
@@ -365,10 +393,9 @@ def check_death(ctx: PS2Context):
 
     try:
         is_crashing = ctx.pine.read_int8(CRASH_STATE_ADDRESS)
+        event_is_crash = current_event_is_crash(ctx)
     except Exception:
         return
-
-    event_is_crash = current_event_is_crash(ctx)
     if is_crashing == 1 and getattr(ctx, "last_crash_state", 0) == 0:
         if event_is_crash is False:
             current_time = time.time()
@@ -403,14 +430,16 @@ def pine_thread_loop(ctx: PS2Context):
             time.sleep(2)
             continue
         if ctx.slot is not None:
-            enforce_state(ctx, loop_count)
-            check_locations(ctx, loop_count)
-            check_death(ctx)
-            update_dynamic_values(ctx)
-            if loop_count % 3 == 0:
-                check_victory(ctx)
-        if loop_count % 10 == 0 and ctx.slot is not None:
-            pass
+            # A single failure (e.g. PCSX2 closed mid-tick) must not kill the tracking thread.
+            try:
+                enforce_state(ctx, loop_count)
+                check_locations(ctx, loop_count)
+                check_death(ctx)
+                update_dynamic_values(ctx)
+                if loop_count % 3 == 0:
+                    check_victory(ctx)
+            except Exception as e:
+                logger.debug(f"[PINE] tick error: {e}")
 
         loop_count += 1
         time.sleep(0.5)

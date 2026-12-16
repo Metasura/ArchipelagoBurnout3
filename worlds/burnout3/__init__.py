@@ -2,6 +2,7 @@ from BaseClasses import Region, Location, Item, Entrance, Tutorial, ItemClassifi
 from worlds.AutoWorld import World, WebWorld
 from worlds.LauncherComponents import Component, components, Type, icon_paths
 from .b3options import Burnout3Options
+import logging
 from multiprocessing import Process
 
 from .items import cars_list, races_list, crashes_list
@@ -18,6 +19,7 @@ ALL_SIGNATURE_NAMES = [s.name for s in signature_list]
 ALL_HEADLINE_NAMES = [h.name for h in headline_list]
 ALL_EVENT_NAMES = RACE_EVENT_NAMES + CRASH_EVENT_NAMES + ALL_SIGNATURE_NAMES + ALL_HEADLINE_NAMES
 ALL_CAR_NAMES = [c.name for c in cars_list]
+VICTORY_NAME = "Victory"
 
 
 CARS_BY_CLASS = {
@@ -199,7 +201,7 @@ class Burnout3World(World):
     web = Burnout3Web()
 
     options_dataclass = Burnout3Options
-    options = Burnout3Options
+    options: Burnout3Options
     
     item_name_to_id = full_item_table
     location_name_to_id = full_loc_table
@@ -238,18 +240,21 @@ class Burnout3World(World):
         self.final_req_count = min(req_medals_count, self.final_gen_count)
 
         if self.final_req_count != req_medals_count or self.final_gen_count != gen_events_count:
-            import logging
-            logging.info(f"[Burnout 3] Adjusted counts: Generated {self.final_gen_count} (requested {gen_events_count}), Required {self.final_req_count} (requested {req_medals_count})")
+            logging.warning(f"[Burnout 3] Adjusted counts: Generated {self.final_gen_count} (requested {gen_events_count}), Required {self.final_req_count} (requested {req_medals_count})")
 
-        if len(full_pool) > self.final_gen_count:
-            self.actual_event_list = self.multiworld.random.sample([event.name for event in medal_pool], self.final_gen_count)
+        if len(medal_pool) > self.final_gen_count:
+            self.actual_event_list = self.random.sample([event.name for event in medal_pool], self.final_gen_count)
         else:
             self.actual_event_list = [event.name for event in medal_pool]
         
+        # One guaranteed car per class actually needed by the generated events.
+        # Every other car of a class is also progression (any car of the class satisfies the logic),
+        # but only these are guaranteed to be in the pool when space is short.
+        needed_classes = {EVENT_CAR_CLASSES.get(event) for event in self.actual_event_list}
         self.progression_cars = []
         for car_class, car_list in CARS_BY_CLASS.items():
-            if car_class != "Special" and car_list:
-                self.progression_cars.append(self.multiworld.random.choice(car_list))
+            if car_class in needed_classes and car_list:
+                self.progression_cars.append(self.random.choice(car_list))
 
     def create_regions(self):
         menu_region = Region("Menu", self.player, self.multiworld)
@@ -259,16 +264,19 @@ class Burnout3World(World):
         headlines_on = self.options.enable_headlines.value
         mode = self.options.gameplay_mode.value
 
+        generated = set(self.actual_event_list)
+
         for name in ALL_EVENT_NAMES:
             if name in ALL_SIGNATURE_NAMES:
-                if signatures_on and mode in [0, 1] :  
+                # Only create the location if at least one event where it can be done is generated.
+                if signatures_on and mode in [0, 1] and generated.intersection(SIGNATURE_BY_RACE.get(name, [])):  
                     loc_name = f"Signature Takedown - {name}"
                     if loc_name in self.location_name_to_id:
                         loc = Burnout3Location(self.player, loc_name, self.location_name_to_id[loc_name], menu_region)
                         menu_region.locations.append(loc)
         
             elif name in ALL_HEADLINE_NAMES:
-                if headlines_on and mode in [0, 2]: 
+                if headlines_on and mode in [0, 2] and generated.intersection(HEADLINE_BY_CRASH.get(name, [])): 
                     loc_name = f"Crash Headline - {name}"
                     if loc_name in self.location_name_to_id:
                         loc = Burnout3Location(self.player, loc_name, self.location_name_to_id[loc_name], menu_region)
@@ -283,8 +291,8 @@ class Burnout3World(World):
                     loc.access_rule = lambda state, n=unlock_item: state.has(n, self.player)
                     menu_region.locations.append(loc)
         
-        victory_loc = Burnout3Location(self.player, "Victory", None, menu_region)
-        victory_loc.place_locked_item(self.create_item("Victory"))
+        victory_loc = Burnout3Location(self.player, VICTORY_NAME, None, menu_region)
+        victory_loc.place_locked_item(Burnout3Item(VICTORY_NAME, ItemClassification.progression, None, self.player))
         menu_region.locations.append(victory_loc)   
         menu_region.add_exits([])
 
@@ -323,11 +331,11 @@ class Burnout3World(World):
 
             def get_safe_start(preferred_list, fallback_list):
                 if preferred_list:
-                    return self.multiworld.random.choice(preferred_list)
+                    return self.random.choice(preferred_list)
                 elif fallback_list:
-                    return self.multiworld.random.choice(fallback_list)
+                    return self.random.choice(fallback_list)
                 else:
-                    return self.multiworld.random.choice(active_events)
+                    return self.random.choice(active_events)
 
             if mode == 1:
                 r1 = get_safe_start(available_races, [e for e in active_events if e in RACE_EVENT_NAMES])
@@ -361,7 +369,7 @@ class Burnout3World(World):
                         has_class_car = any(c in precollected_names for c in possible_cars)
                         
                         if not has_class_car:
-                            start_car = self.multiworld.random.choice(possible_cars)
+                            start_car = self.random.choice(possible_cars)
                             item_car = self.create_item(start_car)
                             self.multiworld.push_precollected(item_car)
                             precollected_names.append(start_car)
@@ -371,28 +379,31 @@ class Burnout3World(World):
             if full_name not in precollected_names:
                 item_pool.append(self.create_item(full_name))
 
+        unfilled_locs = len(self.multiworld.get_unfilled_locations(self.player))
+
         if mode in [0, 1]:
             cars_to_add = [name for name in ALL_CAR_NAMES if name not in precollected_names]
-            prog_cars = [c for c in cars_to_add if hasattr(self, "progression_cars") and c in self.progression_cars]
-            useful_cars = [c for c in cars_to_add if c not in prog_cars]
+            # Guaranteed cars first (one per needed class, unless the class is already covered at start).
+            guaranteed_cars = [
+                c for c in self.progression_cars
+                if c in cars_to_add
+                and not any(p in precollected_names for p in CARS_BY_CLASS[self.car_class_of(c)])
+            ]
+            other_cars = [c for c in cars_to_add if c not in guaranteed_cars]
 
-            for car in prog_cars:
+            for car in guaranteed_cars:
                 item_pool.append(self.create_item(car))
 
-            for name in ALL_CAR_NAMES:
-                if name not in precollected_names:
-                    item_pool.append(self.create_item(name))
-
-            unfilled_locs = len(self.multiworld.get_unfilled_locations(self.player))
+            # Each car only once, and only while there is room left.
+            self.random.shuffle(other_cars)
             space_left = unfilled_locs - len(item_pool)
+            for car in other_cars[:max(0, space_left)]:
+                item_pool.append(self.create_item(car))
 
-            self.multiworld.random.shuffle(useful_cars)
-            for car in useful_cars:
-                if space_left > 0:
-                    item_pool.append(self.create_item(car))
-                    space_left -= 1
-        
-        unfilled_locs = len(self.multiworld.get_unfilled_locations(self.player))
+        if len(item_pool) > unfilled_locs:
+            logging.warning(f"[Burnout 3] Player {self.player_name}: {len(item_pool)} items for {unfilled_locs} "
+                            f"locations. Increase generated_events.")
+
         needed = unfilled_locs - len(item_pool)        
 
         if needed > 0:
@@ -413,6 +424,13 @@ class Burnout3World(World):
             "req_heads": req_heads,
             "death_link": self.options.death_link.value
         }
+
+    @staticmethod
+    def car_class_of(car_name: str):
+        for car_class, car_list in CARS_BY_CLASS.items():
+            if car_name in car_list:
+                return car_class
+        return None
 
     def create_item(self, name: str) -> Item:
         if name not in self.item_name_to_id:
@@ -442,7 +460,8 @@ class Burnout3World(World):
         
         elif name in ALL_CAR_NAMES:
 
-            if hasattr(self, "progression_cars") and name in self.progression_cars:
+            # Any car of a race class satisfies the logic, so all of them are progression.
+            if self.car_class_of(name) not in (None, "Special"):
                 classification = ItemClassification.progression
             else:
                 classification = ItemClassification.useful
@@ -506,18 +525,10 @@ class Burnout3World(World):
                 except KeyError:
                     pass
 
+        # Medal locations all use can_access_event as their rule, so check it directly
+        # instead of walking every location.
         def victory_rule(state):
-            for name in self.actual_event_list:
-                if name in ALL_SIGNATURE_NAMES or name in ALL_HEADLINE_NAMES:
-                    continue
-                
-                loc_name = f"{name} - {self.medal_suffix}"
-                try:
-                    loc = self.multiworld.get_location(loc_name, self.player)
-                    if not loc.can_reach(state):
-                        return False
-                except KeyError:
-                    continue
-            return True
+            return all(can_access_event(state, name) for name in self.actual_event_list)
 
-        self.multiworld.completion_condition[self.player] = victory_rule
+        self.multiworld.get_location(VICTORY_NAME, self.player).access_rule = victory_rule
+        self.multiworld.completion_condition[self.player] = lambda state: state.has(VICTORY_NAME, self.player)
