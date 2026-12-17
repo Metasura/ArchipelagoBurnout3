@@ -15,6 +15,7 @@ Archipelago for Burnout 3 Takedown
   - In PCSX2, Under Tools, Click on Edit Patch.
   - A text editor should pop up paste the content of the pnach file inside and save.
   - Close the game and launch it again a popup will show that a patch as been loaded.
+- Do not enable Nehalem's "Crash on demand" or "Road Rage time limit" patches at the same time: they write to the same memory as the DeathLink code of this pnach.
 
 ## YAML Options
 - Otherwise you will start with a random Race + Car + Crash in All Mode, 2 Random Races (1 Normal and 1 Special (GP Excluded)) + 1 Car in Race Mode or 2 Random Crashs in Crash Mode.
@@ -31,5 +32,4 @@ Archipelago for Burnout 3 Takedown
     
 ## Known Issue
  - In Race Mode (and probably All Mode) the car can rarely be replaced by a filler item (Bonus Point), game should still be beatable.
- - The game will not generate if you select too few events when solo playing.
 -The pnach file causes some issues on Linux systems.
